@@ -29,7 +29,7 @@ import onnxruntime
 from onnx import TensorProto, helper, numpy_helper, shape_inference
 
 # Bump whenever the rewrite changes, so stale cached graphs are rebuilt.
-REWRITE_VERSION = 3
+REWRITE_VERSION = 4
 
 # Height/width the app feeds to models that leave them symbolic. Batch size is
 # always 1 and needs no entry.
@@ -506,37 +506,6 @@ def _make_pads_explicit(node: onnx.NodeProto, g: _Graph) -> list[onnx.NodeProto]
     return [explicit]
 
 
-def _replace_uneven_conv_transpose(
-    node: onnx.NodeProto, g: _Graph
-) -> list[onnx.NodeProto]:
-    """Crop the output separately, as the provider wants the same pad on all sides."""
-    attrs = _attributes(node)
-    pads = attrs.get("pads", [])
-    if (
-        len(set(pads)) < 2
-        or attrs.get("auto_pad", b"NOTSET") != b"NOTSET"
-        or "output_shape" in attrs
-        or node.output[0] not in g.shapes
-    ):
-        return _make_pads_explicit(node, g)
-    dims = len(pads) // 2
-    shape = g.shapes[node.output[0]]
-    x = g.unique(node.output[0])
-    full = onnx.NodeProto()
-    full.CopyFrom(node)
-    full.output[0] = x
-    for attribute in full.attribute:
-        if attribute.name == "pads":
-            attribute.ints[:] = [0] * len(pads)
-    nodes = [full]
-    cropped = [d for d in range(dims) if pads[d] or pads[d + dims]]
-    for d in cropped:
-        output = node.output[0] if d == cropped[-1] else g.unique(node.output[0])
-        nodes.append(g.slice(x, output, d + 2, pads[d], pads[d] + shape[d + 2]))
-        x = output
-    return nodes
-
-
 _REPLACEMENTS: dict[
     str, Callable[[onnx.NodeProto, _Graph], list[onnx.NodeProto] | None]
 ] = {
@@ -547,7 +516,9 @@ _REPLACEMENTS: dict[
     "ReduceL2": _replace_reduce_l2,
     "Split": _replace_split,
     "Conv": _make_pads_explicit,
-    "ConvTranspose": _replace_uneven_conv_transpose,
+    # Uneven pads stay on the CPU. Cropping with Slice instead puts all of XSeg on
+    # CoreML, but took 367 ms rather than 213 ms on the macOS runner.
+    "ConvTranspose": _make_pads_explicit,
     "AveragePool": _make_pads_explicit,
     "MaxPool": _make_pads_explicit,
 }

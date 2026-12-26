@@ -20,13 +20,8 @@ concurrency:
 
 jobs:
   apple-silicon:
-    name: apple-silicon (${{ matrix.units }})
-    strategy:
-      fail-fast: false
-      matrix:
-        units: [ALL, CPUAndGPU]
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 70
     steps:
       - uses: actions/checkout@v5
 
@@ -69,4 +64,4 @@ jobs:
       # slow virtual GPU. Correctness and the number of pieces are meaningful
       # here; the timings are not representative of a real Mac.
       - name: CoreML output matches the CPU
-        run: .venv/bin/python -m app.tools.benchmark_macos --units ${{ matrix.units }} --seconds 1 --max-error 0.02
+        run: .venv/bin/python -m app.tools.benchmark_macos --units ALL CPUAndGPU --seconds 1 --max-error 0.02

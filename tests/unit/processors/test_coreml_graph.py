@@ -178,16 +178,6 @@ def test_convolution_without_pads_gets_explicit_ones():
     assert pads == [0, 0, 0, 0]
 
 
-@pytest.mark.parametrize("pads", [[0, 0, 1, 1], [1, 0, 0, 0], [0, 1, 0, 1]])
-def test_uneven_transposed_convolution(pads):
-    node = helper.make_node("ConvTranspose", ["x", "w"], ["y"], strides=[2, 2])
-    node.attribute.append(helper.make_attribute("pads", pads))
-    model = _model([node], {"x": [1, 3, 8, 8]}, {"w": _image(3, 4, 3, 3)})
-    rewritten = _check(model, {"x": _image(1, 3, 8, 8)}, "Pad")
-    (conv,) = (n for n in rewritten.graph.node if n.op_type == "ConvTranspose")
-    assert {a.name: list(a.ints) for a in conv.attribute}["pads"] == [0, 0, 0, 0]
-
-
 def test_prepare_model_widens_listed_models(tmp_path):
     node = helper.make_node("Cast", ["x"], ["half"], to=TensorProto.FLOAT16)
     mul = helper.make_node("Mul", ["half", "w"], ["scaled"])
