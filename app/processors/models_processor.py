@@ -68,7 +68,7 @@ onnxruntime.set_default_logger_severity(4)
 onnxruntime.log_verbosity_level = -1
 
 # Rewritten graphs and compiled CoreML models. Safe to delete; rebuilt on demand.
-COREML_CACHE_DIR = "coreml-cache"
+COREML_CACHE_DIR = os.path.abspath("coreml-cache")
 
 
 # --- Isolated Process Workers ---
