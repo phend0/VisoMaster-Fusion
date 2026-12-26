@@ -29,7 +29,7 @@ import onnxruntime
 from onnx import TensorProto, helper, numpy_helper, shape_inference
 
 # Bump whenever the rewrite changes, so stale cached graphs are rebuilt.
-REWRITE_VERSION = 1
+REWRITE_VERSION = 2
 
 # Height/width the app feeds to models that leave them symbolic. Batch size is
 # always 1 and needs no entry.
@@ -449,6 +449,49 @@ def _replace_reduce_l2(node: onnx.NodeProto, g: _Graph) -> list[onnx.NodeProto]:
     ]
 
 
+def _replace_split(node: onnx.NodeProto, g: _Graph) -> list[onnx.NodeProto] | None:
+    """The provider has no kernel for Split before opset 13."""
+    x = node.input[0]
+    shape = g.shapes.get(x)
+    if g.opset >= 13 or shape is None:
+        return None
+    attrs = _attributes(node)
+    axis = attrs.get("axis", 0)
+    axis = axis + len(shape) if axis < 0 else axis
+    count = len(node.output)
+    sizes = attrs.get("split") or [shape[axis] // count] * count
+    nodes, start = [], 0
+    for size, output in zip(sizes, node.output):
+        if output:
+            nodes.append(g.slice(x, output, axis, start, start + size))
+        start += size
+    return nodes
+
+
+def _make_pads_explicit(node: onnx.NodeProto, g: _Graph) -> list[onnx.NodeProto]:
+    """Spell out the default of no padding.
+
+    Without the attribute the provider emits a CoreML operation that lacks its
+    required ``pad`` parameter, and compiling the model fails (seen with XSeg).
+    """
+    attrs = _attributes(node)
+    if "pads" in attrs or attrs.get("auto_pad", b"NOTSET") not in (b"NOTSET", b"VALID"):
+        return [node]
+    if "kernel_shape" in attrs:
+        spatial_dims = len(attrs["kernel_shape"])
+    elif node.input[1] in g.shapes:
+        spatial_dims = len(g.shapes[node.input[1]]) - 2
+    else:
+        return [node]
+    explicit = onnx.NodeProto()
+    explicit.CopyFrom(node)
+    kept = [a for a in explicit.attribute if a.name != "auto_pad"]
+    del explicit.attribute[:]
+    explicit.attribute.extend(kept)
+    explicit.attribute.append(helper.make_attribute("pads", [0, 0] * spatial_dims))
+    return [explicit]
+
+
 _REPLACEMENTS: dict[
     str, Callable[[onnx.NodeProto, _Graph], list[onnx.NodeProto] | None]
 ] = {
@@ -457,6 +500,11 @@ _REPLACEMENTS: dict[
     "Flatten": _replace_flatten,
     "Gather": _replace_gather,
     "ReduceL2": _replace_reduce_l2,
+    "Split": _replace_split,
+    "Conv": _make_pads_explicit,
+    "ConvTranspose": _make_pads_explicit,
+    "AveragePool": _make_pads_explicit,
+    "MaxPool": _make_pads_explicit,
 }
 
 # ONNX Runtime merges these into a preceding Conv by itself, which is better
@@ -497,6 +545,29 @@ def _drop_unused_initializers(model: onnx.ModelProto) -> None:
     kept = [i for i in graph.initializer if i.name in used]
     del graph.initializer[:]
     graph.initializer.extend(kept)
+
+
+def widen_to_fp32(model: onnx.ModelProto) -> onnx.ModelProto:
+    """Turn a half-precision model into single precision, in place."""
+
+    def widen(tensor: onnx.TensorProto) -> None:
+        if tensor.data_type == TensorProto.FLOAT16:
+            value = numpy_helper.to_array(tensor).astype(np.float32)
+            tensor.CopyFrom(numpy_helper.from_array(value, tensor.name))
+
+    graph = model.graph
+    for initializer in graph.initializer:
+        widen(initializer)
+    for node in graph.node:
+        for attribute in node.attribute:
+            if attribute.HasField("t"):
+                widen(attribute.t)
+            elif node.op_type == "Cast" and attribute.i == TensorProto.FLOAT16:
+                attribute.i = TensorProto.FLOAT
+    for value in (*graph.value_info, *graph.input, *graph.output):
+        if value.type.tensor_type.elem_type == TensorProto.FLOAT16:
+            value.type.tensor_type.elem_type = TensorProto.FLOAT
+    return model
 
 
 def optimize_for_coreml(
@@ -550,7 +621,14 @@ def prepare_model(model_name: str, onnx_path: str, cache_dir: str) -> str:
         # Write then rename, so an interrupted run leaves no truncated model.
         partial = target.with_suffix(f".{os.getpid()}.tmp")
         onnx.save(model, str(partial))
-        onnxruntime.InferenceSession(str(partial), providers=["CPUExecutionProvider"])
+        # Only a validity check. Extended optimization rejects some valid fp16 graphs.
+        options = onnxruntime.SessionOptions()
+        options.graph_optimization_level = (
+            onnxruntime.GraphOptimizationLevel.ORT_ENABLE_BASIC
+        )
+        onnxruntime.InferenceSession(
+            str(partial), options, providers=["CPUExecutionProvider"]
+        )
         for stale in target.parent.glob(f"{source.stem}.*.onnx"):
             if stale.name[len(source.stem) + 1 :].count(".") == 1:
                 stale.unlink(missing_ok=True)

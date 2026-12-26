@@ -161,6 +161,36 @@ def test_weights_listed_as_inputs_become_constants():
     assert [i.name for i in rewritten.graph.input] == ["x"]
 
 
+@pytest.mark.parametrize("sizes", [[2, 4], None])
+def test_split_before_opset_13(sizes):
+    attrs = {"split": sizes} if sizes else {}
+    node = helper.make_node("Split", ["x"], ["y", "z"], axis=1, **attrs)
+    model = _model([node], {"x": [1, 6, 4, 4]}, outputs=("y", "z"), opset=11)
+    _check(model, {"x": _image(1, 6, 4, 4)}, "Split")
+
+
+def test_convolution_without_pads_gets_explicit_ones():
+    node = helper.make_node("Conv", ["x", "w"], ["y"], strides=[2, 2])
+    model = _model([node], {"x": [1, 3, 8, 8]}, {"w": _image(4, 3, 3, 3)})
+    rewritten = _check(model, {"x": _image(1, 3, 8, 8)}, "Pad")
+    (conv,) = (n for n in rewritten.graph.node if n.op_type == "Conv")
+    pads = {a.name: list(a.ints) for a in conv.attribute}["pads"]
+    assert pads == [0, 0, 0, 0]
+
+
+def test_widen_to_fp32():
+    nodes = [
+        helper.make_node("Cast", ["x"], ["half"], to=TensorProto.FLOAT16),
+        helper.make_node("Mul", ["half", "w"], ["scaled"]),
+        helper.make_node("Cast", ["scaled"], ["y"], to=TensorProto.FLOAT),
+    ]
+    model = _model(nodes, {"x": [1, 4]}, {"w": np.full((1, 4), 0.5, np.float16)})
+    widened = coreml_graph.widen_to_fp32(model)
+    assert widened.graph.initializer[0].data_type == TensorProto.FLOAT
+    x = _image(1, 4)
+    np.testing.assert_array_equal(_run(widened, {"x": x})[0], x * 0.5)
+
+
 def test_prepare_model_caches_and_notices_a_changed_file(tmp_path):
     source, cache = tmp_path / "net.onnx", str(tmp_path / "cache")
     node = helper.make_node("Flatten", ["x"], ["y"])

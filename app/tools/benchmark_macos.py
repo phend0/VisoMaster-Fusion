@@ -6,6 +6,7 @@
 For each model it times the CPU provider, CoreML on the original graph and CoreML
 on the graph rewritten by ``coreml_graph``, checks that the CoreML output matches
 the CPU's, and prints how many pieces CoreML split the graph into (1 is ideal).
+Half-precision models are also timed in single precision ("as fp32").
 """
 
 import argparse
@@ -19,6 +20,7 @@ from collections import Counter
 from pathlib import Path
 
 import numpy as np
+import onnx
 import onnxruntime
 
 from app.processors.models_data import models_list
@@ -77,7 +79,8 @@ def make_feed(session) -> dict:
     rng = np.random.default_rng(0)
     feed = {}
     for item in session.get_inputs():
-        shape = [int(d) for d in item.shape]
+        # Only a graph that could not be prepared still has a free (batch) dimension.
+        shape = [d if isinstance(d, int) else 1 for d in item.shape]
         dtype = np.float64 if "double" in item.type else np.float32
         if len(shape) == 4:
             ramp = np.linspace(0, 6, shape[2])[:, None] + np.linspace(0, 4, shape[3])
@@ -120,6 +123,53 @@ def coreml_pieces(path: str, feed: dict, providers: list) -> tuple[int, Counter]
     return pieces, on_cpu
 
 
+def single_precision_copy(path: str, folder: str) -> str | None:
+    """Path of an fp32 copy of the model, or None if it has no fp16 weights."""
+    model = onnx.load(path)
+    if not any(
+        w.data_type == onnx.TensorProto.FLOAT16 for w in model.graph.initializer
+    ):
+        return None
+    target = os.path.join(folder, "fp32.onnx")
+    onnx.save(coreml_graph.widen_to_fp32(model), target)
+    return target
+
+
+def benchmark_model(name: str, path: str, args: argparse.Namespace) -> bool:
+    """Print the timings of one model. False if CoreML failed or was inaccurate."""
+    prepared = coreml_graph.prepare_model(name, path, "coreml-cache")
+    ok = prepared != path
+    cpu_session = make_session(prepared, CPU)
+    feed = make_feed(cpu_session)
+    cpu_ms, expected = measure(cpu_session, feed, args.seconds)
+    print(f"\n{name}\n  CPU                        {cpu_ms:8.1f} ms", flush=True)
+    with tempfile.TemporaryDirectory() as folder:
+        graphs = {"original": path, "rewritten": prepared}
+        if widened := single_precision_copy(prepared, folder):
+            graphs["as fp32"] = widened
+        for units in args.units:
+            for label, graph in graphs.items():
+                try:
+                    session = make_session(graph, coreml(units))
+                    ms, actual = measure(session, feed, args.seconds)
+                    pieces, on_cpu = coreml_pieces(graph, feed, coreml(units))
+                except Exception as e:
+                    print(f"  CoreML {units} {label}: FAILED {str(e)[:300]}")
+                    ok &= label != "rewritten"
+                    continue
+                error = np.abs(expected[0].astype("f8") - actual[0].astype("f8")).mean()
+                error /= np.abs(expected[0]).max() + 1e-9
+                if label == "rewritten" and args.max_error:
+                    ok &= bool(error <= args.max_error)
+                print(
+                    f"  CoreML {units:<9} {label:<9} {ms:8.1f} ms  "
+                    f"{cpu_ms / ms:5.1f}x  mean error {error:.1e}  pieces {pieces}  "
+                    f"on CPU {dict(on_cpu.most_common(6))}",
+                    flush=True,
+                )
+    return ok
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--models", nargs="+", default=DEFAULT_MODELS)
@@ -134,39 +184,21 @@ def main() -> int:
         return 1
 
     paths = {m["model_name"]: m["local_path"] for m in models_list}
-    failed = False
+    failed = []
     for name in args.models:
-        path = paths[name]
-        if not os.path.isfile(path):
+        if not os.path.isfile(paths[name]):
             print(f"{name}: not downloaded, skipped")
             continue
-        prepared = coreml_graph.prepare_model(name, path, "coreml-cache")
-        failed |= prepared == path
-        cpu_session = make_session(prepared, CPU)
-        feed = make_feed(cpu_session)
-        cpu_ms, expected = measure(cpu_session, feed, args.seconds)
-        print(f"\n{name}\n  CPU                        {cpu_ms:8.1f} ms", flush=True)
-        for units in args.units:
-            for label, graph in (("original", path), ("rewritten", prepared)):
-                try:
-                    session = make_session(graph, coreml(units))
-                    ms, actual = measure(session, feed, args.seconds)
-                    pieces, on_cpu = coreml_pieces(graph, feed, coreml(units))
-                except Exception as e:
-                    print(f"  CoreML {units} {label}: FAILED {str(e)[:300]}")
-                    failed |= label == "rewritten"
-                    continue
-                error = np.abs(expected[0].astype("f8") - actual[0].astype("f8")).mean()
-                error /= np.abs(expected[0]).max() + 1e-9
-                if label == "rewritten" and args.max_error:
-                    failed |= not error <= args.max_error
-                print(
-                    f"  CoreML {units:<9} {label:<9} {ms:8.1f} ms  "
-                    f"{cpu_ms / ms:5.1f}x  mean error {error:.1e}  pieces {pieces}  "
-                    f"on CPU {dict(on_cpu.most_common(6))}",
-                    flush=True,
-                )
-    return int(failed)
+        try:
+            ok = benchmark_model(name, paths[name], args)
+        except Exception as e:
+            print(f"\n{name}: FAILED {str(e)[:300]}")
+            ok = False
+        if not ok:
+            failed.append(name)
+    if failed:
+        print(f"\nFailed: {', '.join(failed)}")
+    return int(bool(failed))
 
 
 if __name__ == "__main__":
