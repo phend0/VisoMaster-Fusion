@@ -178,6 +178,33 @@ def test_convolution_without_pads_gets_explicit_ones():
     assert pads == [0, 0, 0, 0]
 
 
+@pytest.mark.parametrize("pads", [[0, 0, 1, 1], [1, 0, 0, 0], [0, 1, 0, 1]])
+def test_uneven_transposed_convolution(pads):
+    node = helper.make_node("ConvTranspose", ["x", "w"], ["y"], strides=[2, 2])
+    node.attribute.append(helper.make_attribute("pads", pads))
+    model = _model([node], {"x": [1, 3, 8, 8]}, {"w": _image(3, 4, 3, 3)})
+    rewritten = _check(model, {"x": _image(1, 3, 8, 8)}, "Pad")
+    (conv,) = (n for n in rewritten.graph.node if n.op_type == "ConvTranspose")
+    assert {a.name: list(a.ints) for a in conv.attribute}["pads"] == [0, 0, 0, 0]
+
+
+def test_prepare_model_widens_listed_models(tmp_path):
+    node = helper.make_node("Cast", ["x"], ["half"], to=TensorProto.FLOAT16)
+    mul = helper.make_node("Mul", ["half", "w"], ["scaled"])
+    back = helper.make_node("Cast", ["scaled"], ["y"], to=TensorProto.FLOAT)
+    weights = {"w": np.full((1, 4), 0.5, np.float16)}
+    source = tmp_path / "m.onnx"
+    onnx.save(_model([node, mul, back], {"x": [1, 4]}, weights), str(source))
+    for name, dtype in (
+        ("CodeFormer", TensorProto.FLOAT),
+        ("RestoreFormerPlusPlus", TensorProto.FLOAT16),
+    ):
+        path = coreml_graph.prepare_model(name, str(source), str(tmp_path / name))
+        assert path != str(source)
+        types = {w.data_type for w in onnx.load(path).graph.initializer}
+        assert types == {dtype}
+
+
 def test_widen_to_fp32():
     nodes = [
         helper.make_node("Cast", ["x"], ["half"], to=TensorProto.FLOAT16),

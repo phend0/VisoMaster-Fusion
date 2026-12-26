@@ -29,7 +29,7 @@ import onnxruntime
 from onnx import TensorProto, helper, numpy_helper, shape_inference
 
 # Bump whenever the rewrite changes, so stale cached graphs are rebuilt.
-REWRITE_VERSION = 2
+REWRITE_VERSION = 3
 
 # Height/width the app feeds to models that leave them symbolic. Batch size is
 # always 1 and needs no entry.
@@ -46,6 +46,20 @@ STATIC_SPATIAL_SIZE = {
     "UltraSharpx4": 512,
     "UltraMixx4": 512,
 }
+
+# Half-precision models to run in single precision. On CoreML the swappers are
+# about twice as fast that way and lose less to rounding, and CodeFormer does not
+# compile in half precision at all. RestoreFormerPlusPlus and RealEsrganx2Plus are
+# slower in single precision. Measure others with app.tools.benchmark_macos.
+SINGLE_PRECISION = frozenset(
+    (
+        "Inswapper128",
+        "InStyleSwapper256 Version A",
+        "InStyleSwapper256 Version B",
+        "InStyleSwapper256 Version C",
+        "CodeFormer",
+    )
+)
 
 # Results bigger than this are left to ONNX Runtime rather than folded here.
 _MAX_FOLDED_ELEMENTS = 1_000_000
@@ -492,6 +506,37 @@ def _make_pads_explicit(node: onnx.NodeProto, g: _Graph) -> list[onnx.NodeProto]
     return [explicit]
 
 
+def _replace_uneven_conv_transpose(
+    node: onnx.NodeProto, g: _Graph
+) -> list[onnx.NodeProto]:
+    """Crop the output separately, as the provider wants the same pad on all sides."""
+    attrs = _attributes(node)
+    pads = attrs.get("pads", [])
+    if (
+        len(set(pads)) < 2
+        or attrs.get("auto_pad", b"NOTSET") != b"NOTSET"
+        or "output_shape" in attrs
+        or node.output[0] not in g.shapes
+    ):
+        return _make_pads_explicit(node, g)
+    dims = len(pads) // 2
+    shape = g.shapes[node.output[0]]
+    x = g.unique(node.output[0])
+    full = onnx.NodeProto()
+    full.CopyFrom(node)
+    full.output[0] = x
+    for attribute in full.attribute:
+        if attribute.name == "pads":
+            attribute.ints[:] = [0] * len(pads)
+    nodes = [full]
+    cropped = [d for d in range(dims) if pads[d] or pads[d + dims]]
+    for d in cropped:
+        output = node.output[0] if d == cropped[-1] else g.unique(node.output[0])
+        nodes.append(g.slice(x, output, d + 2, pads[d], pads[d] + shape[d + 2]))
+        x = output
+    return nodes
+
+
 _REPLACEMENTS: dict[
     str, Callable[[onnx.NodeProto, _Graph], list[onnx.NodeProto] | None]
 ] = {
@@ -502,7 +547,7 @@ _REPLACEMENTS: dict[
     "ReduceL2": _replace_reduce_l2,
     "Split": _replace_split,
     "Conv": _make_pads_explicit,
-    "ConvTranspose": _make_pads_explicit,
+    "ConvTranspose": _replace_uneven_conv_transpose,
     "AveragePool": _make_pads_explicit,
     "MaxPool": _make_pads_explicit,
 }
@@ -614,6 +659,8 @@ def prepare_model(model_name: str, onnx_path: str, cache_dir: str) -> str:
         model = optimize_for_coreml(
             onnx.load(str(source)), STATIC_SPATIAL_SIZE.get(model_name)
         )
+        if model_name in SINGLE_PRECISION:
+            model = widen_to_fp32(model)
         # Names the compiled model in ModelCacheDirectory. Without it ONNX Runtime
         # hashes the path, and would reuse a compiled model after a file changed.
         entry = model.metadata_props.add()

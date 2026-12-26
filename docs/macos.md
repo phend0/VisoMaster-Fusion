@@ -34,6 +34,8 @@ data to the CPU and back.
 it: it fixes the input sizes to those the app uses and replaces those operators with
 exact equivalents. Most models a swap uses then contain nothing CoreML lacks. Weights
 and results do not change, apart from rounding in half-precision models.
+The face swappers and CodeFormer run in single precision on CoreML, which is faster
+there but takes twice the memory and disk space for those models.
 
 Rewritten and compiled models are kept in `coreml-cache/`. The first load of a model
 is therefore slow and later ones are not. The folder can be deleted at any time.

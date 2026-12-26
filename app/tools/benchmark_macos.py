@@ -6,7 +6,8 @@
 For each model it times the CPU provider, CoreML on the original graph and CoreML
 on the graph rewritten by ``coreml_graph``, checks that the CoreML output matches
 the CPU's, and prints how many pieces CoreML split the graph into (1 is ideal).
-Half-precision models are also timed in single precision ("as fp32").
+Models that stay in half precision are also timed in single precision ("as fp32");
+coreml_graph.SINGLE_PRECISION lists those that already run that way.
 """
 
 import argparse
@@ -98,7 +99,12 @@ def measure(session, feed: dict, budget: float) -> tuple[float, list]:
     outputs = session.run(None, feed)  # Warm-up: CoreML finishes compiling here.
     times: list[float] = []
     start = time.perf_counter()
-    while len(times) < 3 or (time.perf_counter() - start < budget and len(times) < 50):
+    # Three runs at least, or as many as fit in 20 s for a model that takes that long.
+    while (
+        not times
+        or (len(times) < 3 and time.perf_counter() - start < 20)
+        or (len(times) < 50 and time.perf_counter() - start < budget)
+    ):
         before = time.perf_counter()
         session.run(None, feed)
         times.append((time.perf_counter() - before) * 1000)
