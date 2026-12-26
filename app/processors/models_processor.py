@@ -33,6 +33,7 @@ import torch
 import onnx
 from torchvision.transforms import v2
 
+from app.processors.utils import coreml_graph
 from app.processors.utils import faceutil
 from app.processors.utils import platform_support
 
@@ -65,6 +66,9 @@ if TYPE_CHECKING:
 
 onnxruntime.set_default_logger_severity(4)
 onnxruntime.log_verbosity_level = -1
+
+# Rewritten graphs and compiled CoreML models. Safe to delete; rebuilt on demand.
+COREML_CACHE_DIR = "coreml-cache"
 
 
 # --- Isolated Process Workers ---
@@ -239,7 +243,7 @@ class ModelsProcessor(QtCore.QObject):
         # is both correct and, for those specific graphs, no slower.
         self.coreml_ep_options: Dict[str, Any] = {
             "ModelFormat": "MLProgram",
-            "MLComputeUnits": "ALL",
+            "MLComputeUnits": os.environ.get("VISOMASTER_COREML_UNITS", "ALL"),
             "RequireStaticInputShapes": "1",
             "AllowLowPrecisionAccumulationOnGPU": "1",
         }
@@ -565,7 +569,9 @@ class ModelsProcessor(QtCore.QObject):
             # Some models need a shape-inferred graph before the TensorRT EP can
             # build an engine. This transparently swaps in a cached sidecar; the
             # original path stays untouched for download/integrity checks.
-            onnx_path = self._ensure_trt_ready_onnx(model_name, onnx_path)
+            source_path = onnx_path
+            if self.device_type == "cuda":
+                onnx_path = self._ensure_trt_ready_onnx(model_name, onnx_path)
 
             build_was_triggered = (
                 False  # MP-05: flag to track if build dialog was shown
@@ -756,10 +762,13 @@ class ModelsProcessor(QtCore.QObject):
                 # Force log_severity_level to 3 (ERROR) for the actual load as well, to suppress non-critical warnings from ONNX Runtime that can clutter the console.
                 session_options.log_severity_level = 3
 
-                model_instance = onnxruntime.InferenceSession(
-                    onnx_path,
-                    sess_options=session_options,
-                    providers=model_providers,
+                if self.provider_name == "CoreML":
+                    onnx_path, model_providers = self.prepare_coreml_model(
+                        model_name, onnx_path
+                    )
+
+                model_instance = self._create_session(
+                    model_name, onnx_path, source_path, session_options, model_providers
                 )
 
                 # This ensures the CUDA context is synchronized after a new TRT
@@ -813,6 +822,57 @@ class ModelsProcessor(QtCore.QObject):
                 # MP-05: Only emit hide_build_dialog when a build was triggered.
                 if build_was_triggered:
                     self.hide_build_dialog.emit()
+
+    def prepare_coreml_model(self, model_name: str, onnx_path: str) -> tuple[str, list]:
+        """Return the graph and provider list to load ``model_name`` with on CoreML."""
+        prepared_path = coreml_graph.prepare_model(
+            model_name, onnx_path, COREML_CACHE_DIR
+        )
+        options = dict(self.coreml_ep_options)
+        if prepared_path != onnx_path:
+            # Only a prepared graph carries the key that identifies its weights.
+            # Without one ONNX Runtime can mistake one compiled model for another.
+            compiled_dir = os.path.join(COREML_CACHE_DIR, "compiled")
+            os.makedirs(compiled_dir, exist_ok=True)
+            options["ModelCacheDirectory"] = compiled_dir
+        return prepared_path, [
+            ("CoreMLExecutionProvider", options),
+            "CPUExecutionProvider",
+        ]
+
+    def _create_session(
+        self,
+        model_name: str,
+        onnx_path: str,
+        source_path: str,
+        session_options: Any,
+        providers: list,
+    ) -> Any:
+        """Create an inference session, degrading gracefully without CUDA.
+
+        ONNX Runtime's extended CPU optimizer rejects some fp16 graphs outright
+        (CodeFormer on 1.26), and CoreML can refuse a model at compile time.
+        Neither should make a model unusable, so fall back to basic optimization
+        and then to the original graph on the CPU.
+        """
+        attempts = [(onnx_path, providers, False)]
+        if self.device_type != "cuda":
+            attempts.append((onnx_path, providers, True))
+            attempts.append((source_path, ["CPUExecutionProvider"], True))
+
+        for index, (path, attempt_providers, basic_only) in enumerate(attempts):
+            if basic_only:
+                session_options.graph_optimization_level = (
+                    onnxruntime.GraphOptimizationLevel.ORT_ENABLE_BASIC
+                )
+            try:
+                return onnxruntime.InferenceSession(
+                    path, sess_options=session_options, providers=attempt_providers
+                )
+            except Exception as e:
+                if index == len(attempts) - 1:
+                    raise
+                print(f"[WARN] Loading {model_name} failed ({e}). Retrying...")
 
     def check_and_clear_pending_build(self, model_name: str) -> bool:
         """
@@ -891,11 +951,23 @@ class ModelsProcessor(QtCore.QObject):
 
                     dfm_providers[0] = ("TensorrtExecutionProvider", trt_options)
 
+                dfm_path = self.main_window.dfm_model_manager.get_models_data()[
+                    dfm_model
+                ]
+                graph_path = None
+                if self.provider_name == "CoreML":
+                    prepared_path, dfm_providers = self.prepare_coreml_model(
+                        dfm_model, str(dfm_path)
+                    )
+                    if prepared_path != str(dfm_path):
+                        graph_path = prepared_path
+
                 self.dfm_models[dfm_model] = DFMModel(
-                    self.main_window.dfm_model_manager.get_models_data()[dfm_model],
+                    dfm_path,
                     dfm_providers,
                     self.device,
                     self.gpu_id,
+                    graph_path=graph_path,
                 )
             except Exception:
                 print(f"[ERROR] Failed to load DFM model {dfm_model}.")
@@ -1186,9 +1258,13 @@ class ModelsProcessor(QtCore.QObject):
         """
         Returns GPU memory usage as ``(used_MB, total_MB)``.
 
-        Queries nvidia-smi for accuracy; falls back to ``torch.cuda`` device properties
+        On macOS the GPU shares system memory, so that is what is reported.
+        Elsewhere queries nvidia-smi for accuracy; falls back to ``torch.cuda`` device properties
         if nvidia-smi is unavailable.  Returns ``(0, 0)`` when no GPU is detected.
         """
+        if platform_support.IS_MACOS:
+            return platform_support.unified_memory_mb()
+
         # MP-13: use a single nvidia-smi call for both total and free memory
         try:
             command = f"nvidia-smi --id={self.gpu_id} --query-gpu=memory.total,memory.free --format=csv,noheader,nounits"

@@ -1,0 +1,188 @@
+"""The CoreML graph rewrite must not change what a model computes."""
+
+import numpy as np
+import onnx
+import onnxruntime
+import pytest
+from onnx import TensorProto, helper, numpy_helper
+
+from app.processors.utils import coreml_graph
+from app.processors.utils.coreml_graph import optimize_for_coreml
+
+
+def _model(nodes, inputs, initializers=(), outputs=("y",), opset=13):
+    graph = helper.make_graph(
+        nodes,
+        "test",
+        [
+            helper.make_tensor_value_info(n, TensorProto.FLOAT, shape)
+            for n, shape in inputs.items()
+        ],
+        [helper.make_tensor_value_info(n, TensorProto.FLOAT, None) for n in outputs],
+        [
+            numpy_helper.from_array(np.asarray(v), n)
+            for n, v in dict(initializers).items()
+        ],
+    )
+    return helper.make_model(
+        graph, opset_imports=[helper.make_opsetid("", opset)], ir_version=8
+    )
+
+
+def _run(model, feed):
+    session = onnxruntime.InferenceSession(
+        model.SerializeToString(), providers=["CPUExecutionProvider"]
+    )
+    return session.run(None, feed)
+
+
+def _ops(model):
+    return {node.op_type for node in model.graph.node}
+
+
+def _image(*shape):
+    return np.random.default_rng(0).standard_normal(shape).astype(np.float32)
+
+
+def _check(model, feed, removed):
+    expected = _run(model, feed)
+    rewritten = optimize_for_coreml(
+        onnx.ModelProto.FromString(model.SerializeToString())
+    )
+    assert removed not in _ops(rewritten)
+    for a, b in zip(expected, _run(rewritten, feed), strict=True):
+        assert a.shape == b.shape
+        np.testing.assert_allclose(a, b, rtol=1e-5, atol=1e-5)
+    return rewritten
+
+
+@pytest.mark.parametrize("mode", ["reflect", "constant"])
+@pytest.mark.parametrize(
+    "pads",
+    [
+        [0, 0, 3, 3, 0, 0, 3, 3],
+        [0, 0, 1, 2, 0, 0, 0, 3],
+        [0, 0, 0, 1, 0, 0, 0, 0],
+        [0] * 8,
+    ],
+)
+def test_pad(mode, pads):
+    inputs = ["x", "pads"] + (["value"] if mode == "constant" else [])
+    model = _model(
+        [helper.make_node("Pad", inputs, ["y"], mode=mode)],
+        {"x": [1, 2, 6, 5]},
+        {"pads": np.array(pads, dtype=np.int64), "value": np.float32(0.5)},
+    )
+    _check(model, {"x": _image(1, 2, 6, 5)}, "Pad")
+
+
+def test_unsupported_pad_mode_is_left_alone():
+    model = _model(
+        [helper.make_node("Pad", ["x", "pads"], ["y"], mode="edge")],
+        {"x": [1, 1, 4, 4]},
+        {"pads": np.array([0, 0, 1, 1, 0, 0, 1, 1], dtype=np.int64)},
+    )
+    assert "Pad" in _ops(optimize_for_coreml(model))
+
+
+def test_batch_norm():
+    params = {
+        "scale": np.array([1.5, 0.5], np.float32),
+        "bias": np.array([0.1, -2.0], np.float32),
+        "mean": np.array([3.0, -1.0], np.float32),
+        "var": np.array([4.0, 0.25], np.float32),
+    }
+    model = _model(
+        [helper.make_node("BatchNormalization", ["x", *params], ["y"], epsilon=1e-3)],
+        {"x": [1, 2, 4, 4]},
+        params,
+    )
+    _check(model, {"x": _image(1, 2, 4, 4)}, "BatchNormalization")
+
+
+@pytest.mark.parametrize("axis", [0, 1, 2, -1])
+def test_flatten(axis):
+    model = _model(
+        [helper.make_node("Flatten", ["x"], ["y"], axis=axis)], {"x": [2, 3, 4, 5]}
+    )
+    _check(model, {"x": _image(2, 3, 4, 5)}, "Flatten")
+
+
+@pytest.mark.parametrize("axis,index", [(1, 0), (1, 2), (1, -1), (-1, 3)])
+def test_gather_single_index(axis, index):
+    model = _model(
+        [helper.make_node("Gather", ["x", "i"], ["y"], axis=axis)],
+        {"x": [2, 3, 4]},
+        {"i": np.array(index, dtype=np.int64)},
+    )
+    _check(model, {"x": _image(2, 3, 4)}, "Gather")
+
+
+@pytest.mark.parametrize("opset", [11, 13, 17])
+def test_reduce_l2(opset):
+    model = _model(
+        [helper.make_node("ReduceL2", ["x"], ["y"], axes=[1], keepdims=1)],
+        {"x": [2, 3, 4]},
+        opset=opset,
+    )
+    _check(model, {"x": _image(2, 3, 4)}, "ReduceL2")
+
+
+def test_dynamic_shape_arithmetic_is_folded_away():
+    """The exporter pattern that made CoreML reject the detectors."""
+    model = _model(
+        [
+            helper.make_node("Shape", ["x"], ["shape"]),
+            helper.make_node("Gather", ["shape", "zero"], ["batch"], axis=0),
+            helper.make_node("Unsqueeze", ["batch", "axes"], ["batch1"]),
+            helper.make_node("Concat", ["batch1", "rest"], ["target"], axis=0),
+            helper.make_node("Reshape", ["x", "target"], ["y"]),
+        ],
+        {"x": ["N", 3, "H", "W"]},
+        {
+            "zero": np.array(0, np.int64),
+            "axes": np.array([0], np.int64),
+            "rest": np.array([-1], np.int64),
+        },
+    )
+    x = _image(1, 3, 8, 8)
+    rewritten = optimize_for_coreml(model, spatial_size=8)
+    assert _ops(rewritten) == {"Reshape"}
+    np.testing.assert_array_equal(_run(rewritten, {"x": x})[0], x.reshape(1, -1))
+
+
+def test_weights_listed_as_inputs_become_constants():
+    model = _model(
+        [helper.make_node("Mul", ["x", "w"], ["y"])],
+        {"x": [1, 4], "w": [1, 4]},
+        {"w": np.full((1, 4), 2, np.float32)},
+    )
+    rewritten = optimize_for_coreml(model)
+    assert [i.name for i in rewritten.graph.input] == ["x"]
+
+
+def test_prepare_model_caches_and_notices_a_changed_file(tmp_path):
+    source, cache = tmp_path / "net.onnx", str(tmp_path / "cache")
+    node = helper.make_node("Flatten", ["x"], ["y"])
+    onnx.save(_model([node], {"x": [1, 2, 3]}), str(source))
+
+    first = coreml_graph.prepare_model("Net", str(source), cache)
+    assert first != str(source)
+    assert coreml_graph.prepare_model("Net", str(source), cache) == first
+
+    onnx.save(_model([node], {"x": [1, 2, 3, 4]}), str(source))
+    second = coreml_graph.prepare_model("Net", str(source), cache)
+    assert second != first
+    assert [p.name for p in (tmp_path / "cache" / "graphs").iterdir()] == [
+        second.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+    ]
+    keys = {p.key: p.value for p in onnx.load(second).metadata_props}
+    assert keys["COREML_CACHE_KEY"].isalnum()
+    assert len(keys["COREML_CACHE_KEY"]) <= 64
+
+
+def test_prepare_model_falls_back_to_the_original(tmp_path):
+    broken = tmp_path / "broken.onnx"
+    broken.write_bytes(b"not a model")
+    path = coreml_graph.prepare_model("Broken", str(broken), str(tmp_path / "cache"))
+    assert path == str(broken)

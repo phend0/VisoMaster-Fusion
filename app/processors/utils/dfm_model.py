@@ -32,7 +32,10 @@ def _load_model_bytes_with_shape_inference(model_path: str) -> bytes:
 
 
 class DFMModel:
-    def __init__(self, model_path: str, providers, device="cuda", gpu_id=0):
+    def __init__(
+        self, model_path: str, providers, device="cuda", gpu_id=0, graph_path=None
+    ):
+        """``graph_path`` is an equivalent, already prepared graph to load instead."""
         self._model_path = model_path
         self.providers = providers
         self.device = device
@@ -44,7 +47,7 @@ class DFMModel:
         # partition the graph.  Models without shape annotations (e.g. those
         # exported by MVE PyTorch Trainer) would otherwise raise:
         #   "TensorRT input: … has no shape specified. Please run shape inference first."
-        model_bytes = _load_model_bytes_with_shape_inference(model_path)
+        model_bytes = graph_path or _load_model_bytes_with_shape_inference(model_path)
 
         # D-05: wrap session creation with descriptive error context.
         # If TensorRT still fails (e.g. unsupported ops), retry without it.

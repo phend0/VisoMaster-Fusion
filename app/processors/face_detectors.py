@@ -585,6 +585,12 @@ class FaceDetectors:
             args["input_size"] = (
                 input_size  # Reverted back because some faces are not detected with the auto-resolved size.
             )
+            if self.models_processor.provider_name == "CoreML":
+                # Graphs prepared for CoreML accept one size only, and the VR face
+                # editor asks for its crop size instead of the usual 512.
+                height, width = ort_session.get_inputs()[0].shape[2:4]
+                if isinstance(height, int) and isinstance(width, int):
+                    args["input_size"] = (width, height)
 
         # Run the detector — returns (det, kpss_5, kpss, det_scores)
         det, kpss_5, kpss, det_scores = detection_function(**args)
