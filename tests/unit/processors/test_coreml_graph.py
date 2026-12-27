@@ -195,6 +195,14 @@ def test_prepare_model_widens_listed_models(tmp_path):
         assert types == {dtype}
 
 
+def test_compute_units(monkeypatch):
+    monkeypatch.delenv("VISOMASTER_COREML_UNITS", raising=False)
+    assert coreml_graph.compute_units("Inswapper128") == "CPUAndGPU"
+    assert coreml_graph.compute_units("RealEsrganx2Plus") == "CPUAndNeuralEngine"
+    monkeypatch.setenv("VISOMASTER_COREML_UNITS", "ALL")
+    assert coreml_graph.compute_units("Inswapper128") == "ALL"
+
+
 def test_widen_to_fp32():
     nodes = [
         helper.make_node("Cast", ["x"], ["half"], to=TensorProto.FLOAT16),

@@ -34,8 +34,7 @@ data to the CPU and back.
 it: it fixes the input sizes to those the app uses and replaces those operators with
 exact equivalents. Most models a swap uses then contain nothing CoreML lacks. Weights
 and results do not change, apart from rounding in half-precision models.
-The face swappers and CodeFormer run in single precision on CoreML, which is faster
-there but takes twice the memory and disk space for those models.
+CodeFormer runs in single precision, as CoreML rejects it in half precision.
 
 Rewritten and compiled models are kept in `coreml-cache/`. The first load of a model
 is therefore slow and later ones are not. The folder can be deleted at any time.
@@ -51,11 +50,25 @@ If CoreML rejects a model, the app prints a warning and runs that model on the C
 This compares CPU and CoreML for each downloaded model, with the original and the
 rewritten graph. `pieces` is how many parts CoreML split the model into; 1 is ideal.
 
-`ALL` lets CoreML choose the hardware. If another setting is faster on your Mac, use
-it for the app like this:
+Without `--units` it uses the hardware the app would. Results on an M4 Pro:
+
+| Model | CPU | CoreML |
+|---|---|---|
+| RetinaFace | 25 ms | 4 ms |
+| Inswapper128 | 290 ms | 36 ms |
+| InStyleSwapper256 A | 960 ms | 136 ms |
+| XSeg | 42 ms | 21 ms |
+| FaceParser | 50 ms | 9 ms |
+| GFPGAN v1.4 | 597 ms | 103 ms |
+| CodeFormer | 1548 ms | 135 ms |
+| RestoreFormer++ | 1531 ms | 113 ms |
+| RealESRGAN x2 (512 px tile) | 6658 ms | 146 ms |
+
+The app runs most models on the GPU and the upscalers with the Neural Engine
+(`COMPUTE_UNITS` in `coreml_graph.py`). To use one setting for every model instead:
 
 ```bash
-VISOMASTER_COREML_UNITS=CPUAndGPU ./Start_mac.sh
+VISOMASTER_COREML_UNITS=ALL ./Start_mac.sh
 ```
 
 On Intel Macs CPU stays the default. CoreML was slower there on the original graphs
