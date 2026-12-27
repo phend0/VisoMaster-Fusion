@@ -1,122 +1,85 @@
 # Running VisoMaster Fusion on macOS
 
-The supported configuration for VisoMaster Fusion is Windows/Linux with an
-NVIDIA GPU, using TensorRT or CUDA. macOS has neither, so this is a CPU/CoreML
-port. It runs, and it produces correct output, but it is **much** slower than a
-supported NVIDIA setup — see [Performance](#performance) before committing to it.
+Macs have no CUDA or TensorRT. Models run through ONNX Runtime's CoreML provider
+instead, which uses the GPU (Metal) and, on Apple Silicon, the Neural Engine.
+
+| Mac | Default provider | Recording |
+| --- | --- | --- |
+| Apple Silicon, macOS 14 or later | CoreML | VideoToolbox (hardware) |
+| Intel | CPU, CoreML selectable | libx265 |
 
 ## Setup
 
 ```bash
-brew install ffmpeg
-
-uv venv --python 3.12 .venv
-uv pip install --python .venv/bin/python -r requirements_mac.txt
-.venv/bin/python download_models.py    # ~16 GB
-
+brew install uv ffmpeg
+git clone https://github.com/VisoMasterFusion/VisoMaster-Fusion
+cd VisoMaster-Fusion
 ./Start_mac.sh
 ```
 
-`Start.bat` / `Start_Portable.bat` are Windows-only and assume a portable NVIDIA
-runtime; `Start_mac.sh` replaces both.
+The first run installs Python 3.12, the requirements and the models (about 16 GB).
+Later runs start the app directly. After a `git pull`, run
+`./Start_mac.sh --update`.
 
-## Why a separate requirements file
+`Start.bat`, `Start_Portable.bat` and the portable launcher are Windows-only.
 
-`requirements_cu13.txt` cannot be installed on macOS. It pins `torch==2.11.0+cu130`,
-`onnxruntime-gpu`, `tensorrt-cu13`, and the `nvidia-*` CUDA runtime wheels, none
-of which publish macOS builds.
+## How CoreML is made to work
 
-`requirements_mac.txt` also has hard version ceilings that do not exist on other
-platforms:
+Handing the original models to CoreML gains little. CoreML only accepts fixed
+input sizes here, and has no kernel for `Pad`, `BatchNormalization`, `Flatten`,
+`Gather` and `ReduceL2`. Each such node splits the model, and every split copies
+data to the CPU and back.
 
-| Package | macOS x86_64 ceiling | Reason |
-| --- | --- | --- |
-| `torch` / `torchvision` | 2.2.2 / 0.17.2 | PyTorch stopped publishing x86_64 macOS wheels after 2.2.2 |
-| `onnxruntime` | 1.23.2 | latest with macOS wheels; replaces `onnxruntime-gpu` |
-| TensorRT | unavailable | NVIDIA-only |
+`app/processors/utils/coreml_graph.py` rewrites a model the first time CoreML loads
+it: it fixes the input sizes to those the app uses and replaces those operators with
+exact equivalents. Most models a swap uses then contain nothing CoreML lacks. Weights
+and results do not change, apart from rounding in half-precision models.
+The face swappers and CodeFormer run in single precision on CoreML, which is faster
+there but takes twice the memory and disk space for those models.
 
-The app already treats TensorRT as optional (`[WARN] No TensorRT Found`), so its
-absence is not fatal.
+Rewritten and compiled models are kept in `coreml-cache/`. The first load of a model
+is therefore slow and later ones are not. The folder can be deleted at any time.
 
-`tensorflow`, `keras`, and `lightning` appear in `requirements_cu13.txt` but are
-never imported by `app/`, so they are omitted here.
+If CoreML rejects a model, the app prints a warning and runs that model on the CPU.
 
-## Execution providers
+## Measuring and tuning speed
 
-Provider choice is no longer a hardcoded list. `app/processors/utils/platform_support.py`
-detects what the machine actually supports and the UI offers only those, so on a
-Mac the "Providers Priority" dropdown shows `CPU` and `CoreML` rather than
-CUDA/TensorRT options that would crash.
-
-A workspace saved on an NVIDIA machine will request `TensorRT` or `CUDA`. Rather
-than failing, that is downgraded to the best locally available provider with a
-warning.
-
-### CoreML
-
-CoreML is wired up and selectable, but on **Intel** Macs it defaults to second
-place behind CPU. Two findings drove that:
-
-1. **Correctness.** CoreML must run with `RequireStaticInputShapes=1`. Several
-   models here (RetinaFace, `det_10g`) have dynamic dimensions, and without that
-   flag CoreML returns wrong-shaped outputs — inference dies with
-   `Invalid shape for output feature`.
-2. **Speed.** With that flag set, CoreML hands the dynamic subgraphs back to the
-   CPU EP, so it contributes little and adds partitioning overhead. Measured on
-   an i7-9750H / Radeon Pro 5300M:
-
-   | Model | CPU | CoreML |
-   | --- | --- | --- |
-   | `det_10g` (detect) | 62 ms | 65 ms |
-   | `w600k_r50` (recognize) | 84 ms | 89 ms |
-   | `inswapper_128.fp16` (swap) | 1021 ms | 1244 ms |
-
-   CoreML does win on fully static graphs (`vgg_combo_relu3_3_relu3_1`:
-   108 ms vs 284 ms), which is why it stays available.
-
-On **Apple Silicon** CoreML is ranked first, since the Neural Engine changes the
-picture entirely. That path is untested — the port was developed and verified on
-an Intel Mac.
-
-## Performance
-
-Roughly **1.2 s per face swap** on an i7-9750H. That is usable for single images
-and fine for experimenting, but it makes video work impractical: a 30-second
-30 fps clip is ~900 frames, or around 20 minutes of processing before restorers
-and enhancers are enabled.
-
-There is no way around this on Intel Mac hardware. Torch is capped at 2.2.2, there
-is no CUDA, and MPS cannot be used for the model inference itself (see below).
-
-## Why torch runs on CPU and not MPS
-
-MPS *is* available on Metal 3 Macs, including Intel ones with an AMD GPU, and
-plain torch ops do run on it. The pipeline still keeps tensors on the CPU because
-inference binds torch tensors directly into ONNX Runtime:
-
-```python
-io_binding.bind_input(
-    device_type=self.models_processor.device_type,
-    buffer_ptr=image.data_ptr(),
-    ...
-)
+```bash
+.venv/bin/python -m app.tools.benchmark_macos --units ALL CPUAndGPU CPUAndNeuralEngine
 ```
 
-There are ~74 such bindings. ONNX Runtime has no `mps` device and cannot
-dereference a Metal buffer pointer, so an MPS tensor would be bound as garbage
-rather than failing loudly. Moving torch to MPS would require staging every
-bound tensor through the CPU each frame, which would cost more in transfers than
-it saves.
+This compares CPU and CoreML for each downloaded model, with the original and the
+rewritten graph. `pieces` is how many parts CoreML split the model into; 1 is ideal.
 
-`platform_support.torch_device_for_provider()` is the single place that decides
-this, if someone wants to revisit it.
+`ALL` lets CoreML choose the hardware. If another setting is faster on your Mac, use
+it for the app like this:
 
-## Known limitations
+```bash
+VISOMASTER_COREML_UNITS=CPUAndGPU ./Start_mac.sh
+```
 
-- **Virtual camera** — `pyvirtualcam` needs OBS's virtual camera installed on
-  macOS. The rest of the app works without it.
-- **TensorRT features** — engine building, the TensorRT cache manager, and the
-  "TensorRT-Engine" provider are all inert.
-- **Unrelated test failures** — `tests/unit` reports 50 failures on macOS. These
-  are pre-existing and reproduce identically on a clean checkout of `main`; they
-  are not caused by this port.
+On Intel Macs CPU stays the default. CoreML was slower there on the original graphs
+(i7-9750H / Radeon Pro 5300M: `inswapper_128` 1244 ms against 1021 ms on CPU), and
+the rewritten graphs have not been measured on Intel.
+
+## Why torch stays on the CPU
+
+Only the models run on the GPU; the image processing between them runs on the CPU.
+Torch does support Metal, but the pipeline passes tensors to ONNX Runtime by memory
+address, and ONNX Runtime cannot read a Metal buffer. Every tensor would have to be
+copied back before each model. `platform_support.torch_device_for_provider()` is the
+place that decides this.
+
+## Notes
+
+- **Webcam:** macOS asks for camera permission for the terminal app. If no webcam
+  appears, enable it under System Settings > Privacy & Security > Camera, then
+  restart the terminal.
+- **Virtual camera:** needs OBS with its virtual camera installed.
+- **SDR presets:** p1-p7 are NVIDIA presets. With libx265 they select the nearest
+  equivalent; VideoToolbox has none and ignores them, as it does the AQ switches.
+- **Memory bar:** shows system memory, which the GPU shares.
+- **Workspaces from Windows:** a saved TensorRT or CUDA setting falls back to the best
+  provider available, and a Windows webcam backend to the default one.
+- **Rosetta:** an Intel Python on Apple Silicon has no GPU acceleration.
+  `Start_mac.sh` refuses to run with one.

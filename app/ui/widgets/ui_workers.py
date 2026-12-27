@@ -216,7 +216,7 @@ class TargetMediaLoaderWorker(qtc.QThread):
             self.main_window.targetVideosList, True
         )
         camera_backend = CAMERA_BACKENDS[
-            self.control_snapshot.get("WebcamBackendSelection", "DirectShow")
+            self.control_snapshot.get("WebcamBackendSelection", "Default")
         ]
         max_no = int(self.control_snapshot.get("WebcamMaxNoSelection", 1))
 

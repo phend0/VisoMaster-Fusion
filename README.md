@@ -64,6 +64,7 @@ The first launch downloads the portable runtime, dependencies, FFmpeg, and model
 ## 💻 System Requirements
 
 - **Operating system:** Windows 10 or Windows 11, 64-bit
+- **macOS:** Apple Silicon (macOS 14 or later) or Intel, see [Running on macOS](./docs/macos.md)
 - **GPU:** Nvidia GPU recommended
 - **VRAM:** 6 GB minimum for basic use; 8-12 GB or more recommended for heavier workflows
 - **Driver:** Nvidia driver `>=576.57` recommended for CUDA 12.9 support

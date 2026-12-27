@@ -5,6 +5,98 @@ import subprocess
 from typing import Dict, Any, Optional, Mapping, Tuple, List
 import numpy
 
+from app.processors.utils import platform_support
+
+# libx265 presets of roughly the same speed rank as NVENC's p1 (fastest) .. p7.
+NVENC_TO_X265_PRESET = {
+    "p1": "ultrafast",
+    "p2": "superfast",
+    "p3": "veryfast",
+    "p4": "faster",
+    "p5": "fast",
+    "p6": "medium",
+    "p7": "slow",
+}
+
+
+def sdr_video_args(control: Mapping[str, Any], quality: int) -> List[str]:
+    """FFmpeg codec arguments for 10-bit SDR HEVC on this machine's best encoder.
+
+    ``quality`` is on the 0-51 scale of NVENC's ``-cq`` and x265's ``-crf``, lower
+    being better.
+    """
+    preset = str(control.get("FFPresetsSDRSelection", "p4"))
+    spatial_aq = int(control.get("FFSpatialAQToggle", 0))
+    temporal_aq = int(control.get("FFTemporalAQToggle", 0))
+
+    encoder = platform_support.sdr_hevc_encoder()
+    if encoder == "hevc_nvenc":
+        return [
+            "-c:v",
+            "hevc_nvenc",
+            "-preset",
+            preset,
+            "-profile:v",
+            "main10",
+            "-cq",
+            str(quality),
+            "-pix_fmt",
+            "yuv420p10le",
+            "-colorspace",
+            "rgb",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-spatial-aq",
+            str(spatial_aq),
+            "-temporal-aq",
+            str(temporal_aq),
+            "-tier",
+            "high",
+            "-tag:v",
+            "hvc1",
+        ]
+
+    if encoder == "hevc_videotoolbox":
+        # VideoToolbox rates quality 1-100, higher being better. It has no presets
+        # and no AQ switches.
+        codec_args = [
+            "-c:v",
+            "hevc_videotoolbox",
+            "-allow_sw",
+            "1",
+            "-q:v",
+            str(max(1, min(100, round(100 - 1.8 * quality)))),
+            "-pix_fmt",
+            "p010le",
+        ]
+    else:
+        codec_args = [
+            "-c:v",
+            "libx265",
+            "-preset",
+            NVENC_TO_X265_PRESET.get(preset, "fast"),
+            "-crf",
+            str(quality),
+            "-x265-params",
+            f"log-level=error:aq-mode={spatial_aq}:cutree={temporal_aq}",
+            "-pix_fmt",
+            "yuv420p10le",
+        ]
+    return codec_args + [
+        "-profile:v",
+        "main10",
+        "-colorspace",
+        "bt709",
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "bt709",
+        "-tag:v",
+        "hvc1",
+    ]
+
 
 class FFmpegEncoder:
     """
@@ -317,34 +409,7 @@ class FFmpegEncoder:
                 ]
             )
         else:
-            args.extend(
-                [
-                    "-c:v",
-                    "hevc_nvenc",
-                    "-preset",
-                    str(control.get("FFPresetsSDRSelection", "p4")),
-                    "-profile:v",
-                    "main10",
-                    "-cq",
-                    str(ffquality),
-                    "-pix_fmt",
-                    "yuv420p10le",
-                    "-colorspace",
-                    "rgb",
-                    "-color_primaries",
-                    "bt709",
-                    "-color_trc",
-                    "bt709",
-                    "-spatial-aq",
-                    str(int(control.get("FFSpatialAQToggle", 0))),
-                    "-temporal-aq",
-                    str(int(control.get("FFTemporalAQToggle", 0))),
-                    "-tier",
-                    "high",
-                    "-tag:v",
-                    "hvc1",
-                ]
-            )
+            args.extend(sdr_video_args(control, ffquality))
 
         target_matrix = "bt2020nc" if control.get("HDREncodeToggle") else "bt709"
         scale_params = f"in_range=pc:out_range=tv:out_color_matrix={target_matrix}"

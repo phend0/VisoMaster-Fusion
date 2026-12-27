@@ -14,11 +14,14 @@ Provider names are the user-facing strings stored in
 ``ModelsProcessor.update_provider_configuration``.
 """
 
+import functools
 import os
 import platform
+import subprocess
 import sys
 import threading
 
+import psutil
 import torch
 
 SYSTEM_PLATFORM = platform.system()
@@ -108,6 +111,12 @@ def default_execution_provider() -> str:
     return available_execution_providers()[0]
 
 
+def unified_memory_mb() -> tuple:
+    """``(used, total)`` system memory in MB, which the GPU shares on a Mac."""
+    memory = psutil.virtual_memory()
+    return (memory.total - memory.available) // 2**20, memory.total // 2**20
+
+
 def torch_device_for_provider(provider_name: str, gpu_id: int = 0) -> tuple:
     """Map a provider name to ``(device, device_type)`` for torch tensors.
 
@@ -136,6 +145,30 @@ def default_torch_device() -> str:
     provider can bind them.
     """
     return torch_device_for_provider(default_execution_provider())[0]
+
+
+@functools.lru_cache(maxsize=1)
+def sdr_hevc_encoder() -> str:
+    """FFmpeg HEVC encoder for normal recordings.
+
+    VideoToolbox is limited to Apple Silicon because Intel Macs only support it with
+    a fixed bitrate, not with the quality setting the app exposes.
+    """
+    if not IS_MACOS:
+        return "hevc_nvenc" if has_cuda() else "libx265"
+    if has_neural_engine():
+        try:
+            listing = subprocess.run(
+                ["ffmpeg", "-hide_banner", "-encoders"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            ).stdout
+            if "hevc_videotoolbox" in listing:
+                return "hevc_videotoolbox"
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return "libx265"
 
 
 def supports_fp16(device_type: str) -> bool:
