@@ -232,8 +232,8 @@ class ModelsProcessor(QtCore.QObject):
         }
 
         # Default CoreML options (macOS). MLProgram is the modern model format and
-        # is required for fp16 compute; ALL lets CoreML place ops on the Neural
-        # Engine / GPU / CPU as it sees fit.
+        # is required for fp16 compute. prepare_coreml_model() sets the compute
+        # units for each model.
         #
         # RequireStaticInputShapes is not optional. Several models here (RetinaFace
         # / det_10g among them) have dynamic dimensions, and CoreML silently
@@ -243,7 +243,7 @@ class ModelsProcessor(QtCore.QObject):
         # is both correct and, for those specific graphs, no slower.
         self.coreml_ep_options: Dict[str, Any] = {
             "ModelFormat": "MLProgram",
-            "MLComputeUnits": os.environ.get("VISOMASTER_COREML_UNITS", "ALL"),
+            "MLComputeUnits": coreml_graph.compute_units(""),
             "RequireStaticInputShapes": "1",
             "AllowLowPrecisionAccumulationOnGPU": "1",
         }
@@ -829,6 +829,7 @@ class ModelsProcessor(QtCore.QObject):
             model_name, onnx_path, COREML_CACHE_DIR
         )
         options = dict(self.coreml_ep_options)
+        options["MLComputeUnits"] = coreml_graph.compute_units(model_name)
         if prepared_path != onnx_path:
             # Only a prepared graph carries the key that identifies its weights.
             # Without one ONNX Runtime can mistake one compiled model for another.

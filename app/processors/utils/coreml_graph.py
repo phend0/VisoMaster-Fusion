@@ -29,7 +29,7 @@ import onnxruntime
 from onnx import TensorProto, helper, numpy_helper, shape_inference
 
 # Bump whenever the rewrite changes, so stale cached graphs are rebuilt.
-REWRITE_VERSION = 4
+REWRITE_VERSION = 5
 
 # Height/width the app feeds to models that leave them symbolic. Batch size is
 # always 1 and needs no entry.
@@ -47,19 +47,26 @@ STATIC_SPATIAL_SIZE = {
     "UltraMixx4": 512,
 }
 
-# Half-precision models to run in single precision. On CoreML the swappers are
-# about twice as fast that way and lose less to rounding, and CodeFormer does not
-# compile in half precision at all. RestoreFormerPlusPlus and RealEsrganx2Plus are
-# slower in single precision. Measure others with app.tools.benchmark_macos.
-SINGLE_PRECISION = frozenset(
-    (
-        "Inswapper128",
-        "InStyleSwapper256 Version A",
-        "InStyleSwapper256 Version B",
-        "InStyleSwapper256 Version C",
-        "CodeFormer",
-    )
-)
+# Half-precision models to run in single precision. CodeFormer does not compile in
+# half precision. The swappers are faster in half precision on a real GPU (M4 Pro:
+# 36 against 43 ms), though not on the virtual one of the CI runner.
+SINGLE_PRECISION = frozenset(("CodeFormer",))
+
+# Hardware CoreML may use, measured on an M4 Pro with app.tools.benchmark_macos.
+# The GPU alone is best for nearly every model. Given the choice, CoreML puts part
+# of the half-precision ones on the Neural Engine: Inswapper128 then takes 132 ms
+# instead of 36 ms, and RestoreFormerPlusPlus is slower and less accurate.
+DEFAULT_COMPUTE_UNITS = "CPUAndGPU"
+COMPUTE_UNITS = {
+    # 146 ms on the Neural Engine, 200 ms with ALL, 310 ms on the GPU.
+    "RealEsrganx2Plus": "CPUAndNeuralEngine",
+    # Same kind of network, not measured: leave the choice to CoreML.
+    "RealEsrganx4Plus": "ALL",
+    "BSRGANx2": "ALL",
+    "BSRGANx4": "ALL",
+    "UltraSharpx4": "ALL",
+    "UltraMixx4": "ALL",
+}
 
 # Results bigger than this are left to ONNX Runtime rather than folded here.
 _MAX_FOLDED_ELEMENTS = 1_000_000
@@ -73,6 +80,13 @@ _EXACT_OPS = frozenset(
     ("Cast", "Concat", "Expand", "Gather", "Identity", "Reshape", "Slice", "Split")
     + ("Squeeze", "Tile", "Transpose", "Unsqueeze", "ConstantOfShape")
 )
+
+
+def compute_units(model_name: str) -> str:
+    """CoreML's MLComputeUnits for a model. VISOMASTER_COREML_UNITS overrides all."""
+    return os.environ.get("VISOMASTER_COREML_UNITS") or COMPUTE_UNITS.get(
+        model_name, DEFAULT_COMPUTE_UNITS
+    )
 
 
 def pin_input_shapes(model: onnx.ModelProto, spatial_size: int | None) -> bool:

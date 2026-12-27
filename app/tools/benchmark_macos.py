@@ -153,7 +153,7 @@ def benchmark_model(name: str, path: str, args: argparse.Namespace) -> bool:
         graphs = {"original": path, "rewritten": prepared}
         if widened := single_precision_copy(prepared, folder):
             graphs["as fp32"] = widened
-        for units in args.units:
+        for units in args.units or [coreml_graph.compute_units(name)]:
             for label, graph in graphs.items():
                 try:
                     session = make_session(graph, coreml(units))
@@ -168,7 +168,7 @@ def benchmark_model(name: str, path: str, args: argparse.Namespace) -> bool:
                 if label == "rewritten" and args.max_error:
                     ok &= bool(error <= args.max_error)
                 print(
-                    f"  CoreML {units:<9} {label:<9} {ms:8.1f} ms  "
+                    f"  CoreML {units:<18} {label:<9} {ms:8.1f} ms  "
                     f"{cpu_ms / ms:5.1f}x  mean error {error:.1e}  pieces {pieces}  "
                     f"on CPU {dict(on_cpu.most_common(6))}",
                     flush=True,
@@ -179,7 +179,9 @@ def benchmark_model(name: str, path: str, args: argparse.Namespace) -> bool:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--models", nargs="+", default=DEFAULT_MODELS)
-    parser.add_argument("--units", nargs="+", default=["ALL"])
+    parser.add_argument(
+        "--units", nargs="+", help="default: what the app uses for each model"
+    )
     parser.add_argument("--seconds", type=float, default=2.0, help="per measurement")
     parser.add_argument(
         "--max-error", type=float, help="fail if mean error exceeds this fraction"
